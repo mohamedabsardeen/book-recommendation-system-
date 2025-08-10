@@ -1,0 +1,268 @@
+import numpy as np
+import pandas as pd
+from sklearn.preprocessing import StandardScaler, MultiLabelBinarizer
+from sklearn.model_selection import train_test_split
+import tensorflow as tf
+from tensorflow.keras import layers, models
+import pickle
+
+class BookRecommendationSystem:
+    def _init_(self):
+        # Initialize data structures and preprocessors
+        self.users = {}  # User profiles: {user_id: {'history': [(book_id, rating)], 'preferences': {...}}}
+        self.books_df = None  # Book metadata
+        self.ratings_df = None  # User-book interactions
+        self.model = None  # MLP model
+        self.scaler = StandardScaler()  # For numerical features
+        self.mlb = MultiLabelBinarizer()  # For multi-hot encoding genres
+        self.genre_columns = None  # Encoded genre column names
+
+    def load_data(self, books_file, ratings_file):
+        """Load book and ratings data from CSV files"""
+        self.books_df = pd.read_csv(books_file)
+        self.ratings_df = pd.read_csv(ratings_file)
+
+        # Ensure required columns exist
+        required_book_cols = ['book_id', 'title', 'genres', 'publication_year']
+        required_rating_cols = ['user_id', 'book_id', 'rating']
+        for col in required_book_cols:
+            if col not in self.books_df.columns:
+                raise ValueError(f"Missing column {col} in books.csv")
+        for col in required_rating_cols:
+            if col not in self.ratings_df.columns:
+                raise ValueError(f"Missing column {col} in ratings.csv")
+
+    def preprocess_book_data(self):
+        """Convert book metadata into numerical features"""
+        # Handle genres: split pipe-separated values and apply multi-hot encoding
+        self.books_df['genres'] = self.books_df['genres'].fillna('').str.split('|')
+        self.books_df['genres'] = self.books_df['genres'].apply(lambda x: [g for g in x if g])
+        genre_encoded = self.mlb.fit_transform(self.books_df['genres'])
+        self.genre_columns = self.mlb.classes_
+
+        # Create genre DataFrame
+        genre_df = pd.DataFrame(genre_encoded, columns=self.genre_columns, index=self.books_df.index)
+
+        # Normalize publication year
+        year_scaled = self.scaler.fit_transform(self.books_df[['publication_year']].fillna(0))
+
+        # Combine book features
+        self.book_features = np.hstack([genre_encoded, year_scaled])
+        self.books_df['year_scaled'] = year_scaled
+
+    def create_user_profiles(self):
+        """Create user profiles from ratings data"""
+        for user_id in self.ratings_df['user_id'].unique():
+            self.users[user_id] = {
+                'history': [],
+                'preferences': {
+                    'avg_rating': 0.0,
+                    'num_ratings': 0,
+                    'preferred_genres': set()
+                }
+            }
+            # Get user's ratings
+            user_ratings = self.ratings_df[self.ratings_df['user_id'] == user_id][['book_id', 'rating']].values
+            self.users[user_id]['history'] = [(int(book_id), float(rating)) for book_id, rating in user_ratings]
+
+            # Calculate preferences
+            ratings = [r for _, r in self.users[user_id]['history']]
+            self.users[user_id]['preferences']['avg_rating'] = np.mean(ratings) if ratings else 3.0
+            self.users[user_id]['preferences']['num_ratings'] = len(ratings)
+
+            # Derive preferred genres from rated books
+            user_books = self.books_df[self.books_df['book_id'].isin([b for b, _ in self.users[user_id]['history']])]
+            for genres in user_books['genres']:
+                self.users[user_id]['preferences']['preferred_genres'].update(genres)
+
+    def build_mlp_model(self, input_dim):
+        """Create and return MLP model"""
+        model = models.Sequential([
+            layers.Dense(128, activation='relu', input_shape=(input_dim,)),
+            layers.Dropout(0.2),
+            layers.Dense(64, activation='relu'),
+            layers.Dropout(0.2),
+            layers.Dense(32, activation='relu'),
+            layers.Dropout(0.2),
+            layers.Dense(1, activation='linear')  # Predict rating (0-5)
+        ])
+
+        model.compile(
+            optimizer='adam',
+            loss='mean_squared_error',
+            metrics=['mae']
+        )
+        return model
+
+    def train_model(self, epochs=10, batch_size=32):
+        """Train the MLP model with user-book interactions"""
+        if self.books_df is None or self.ratings_df is None:
+            raise ValueError("Data not loaded. Call load_data() first.")
+
+        # Prepare training data
+        X = []
+        y = []
+
+        for _, row in self.ratings_df.iterrows():
+            user_id = row['user_id']
+            book_id = row['book_id']
+            rating = row['rating']
+
+            # User features
+            user = self.users.get(user_id, {})
+            user_prefs = user.get('preferences', {})
+            preferred_genres = user_prefs.get('preferred_genres', set())
+            genre_vector = np.zeros(len(self.genre_columns))
+            for genre in preferred_genres:
+                if genre in self.genre_columns:
+                    genre_vector[np.where(self.genre_columns == genre)[0][0]] = 1
+            user_features = [
+                user_prefs.get('avg_rating', 3.0),
+                user_prefs.get('num_ratings', 0),
+                *genre_vector
+            ]
+
+            # Book features
+            book_idx = self.books_df.index[self.books_df['book_id'] == book_id]
+            if not book_idx.empty:
+                book_idx = book_idx[0]
+                book_features = self.book_features[book_idx]
+
+                # Combine features
+                input_features = np.concatenate([user_features, book_features])
+                X.append(input_features)
+                y.append(rating)
+
+        X = np.array(X)
+        y = np.array(y)
+
+        # Split data
+        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+        # Build and train model
+        self.model = self.build_mlp_model(X.shape[1])
+        history = self.model.fit(
+            X_train, y_train,
+            epochs=epochs,
+            batch_size=batch_size,
+            validation_data=(X_test, y_test),
+            verbose=1
+        )
+
+        return history
+
+    def get_recommendations(self, user_id=None, preferred_genres=None, num_recommendations=5):
+        """Generate book recommendations for a user or based on input preferences"""
+        if not self.model:
+            raise ValueError("Model not trained yet")
+
+        # Prepare user features
+        if user_id is not None and user_id in self.users:
+            # Existing user
+            user_prefs = self.users[user_id]['preferences']
+            genre_vector = np.zeros(len(self.genre_columns))
+            for genre in user_prefs['preferred_genres']:
+                if genre in self.genre_columns:
+                    genre_vector[np.where(self.genre_columns == genre)[0][0]] = 1
+            user_features = [
+                user_prefs['avg_rating'],
+                user_prefs['num_ratings'],
+                *genre_vector
+            ]
+        elif preferred_genres is not None:
+            # New user with input preferences
+            genre_vector = np.zeros(len(self.genre_columns))
+            for genre in preferred_genres:
+                if genre in self.genre_columns:
+                    genre_vector[np.where(self.genre_columns == genre)[0][0]] = 1
+            user_features = [
+                3.0,  # Default average rating
+                0,    # Default number of ratings
+                *genre_vector
+            ]
+        else:
+            raise ValueError("Must provide user_id or preferred_genres")
+
+        # Predict ratings for all books
+        predictions = []
+        for idx in range(len(self.books_df)):
+            book_features = self.book_features[idx]
+            input_features = np.concatenate([user_features, book_features])
+            pred = self.model.predict(np.array([input_features]), verbose=0)[0][0]
+            predictions.append((self.books_df.iloc[idx]['book_id'], pred))
+
+        # Sort by predicted rating and return top recommendations
+        predictions.sort(key=lambda x: x[1], reverse=True)
+        top_recs = predictions[:num_recommendations]
+
+        # Format recommendations with book titles
+        result = []
+        for book_id, rating in top_recs:
+            book_title = self.books_df[self.books_df['book_id'] == book_id]['title'].values[0]
+            result.append((book_id, book_title, rating))
+        return result
+
+    def save_model(self, filepath):
+        """Save the trained model and preprocessors"""
+        if self.model:
+            self.model.save(f"{filepath}_model.h5")
+            with open(f"{filepath}_preprocessors.pkl", 'wb') as f:
+                pickle.dump({
+                    'scaler': self.scaler,
+                    'mlb': self.mlb,
+                    'genre_columns': self.genre_columns
+                }, f)
+
+# Example usage
+if _name_ == "_main_":
+    # Sample data (replace with actual files)
+    books_data = pd.DataFrame({
+        'book_id': [1, 2, 3, 4, 5, 6, 7],
+        'title': ['Book A', 'Book B', 'Book C', 'Book D', 'Book E', 'Book F', 'Book G'],
+        'genres': ['Love', 'Mystery', 'Action', 'Sci-Fi', 'Romance', 'Horror', ''],  # Added '' for the 7th book
+        'publication_year': [2010, 2015, 2018, 2020, 2021, 2022, 2023]  # Removed extra year
+    })
+    books_data.to_csv('books.csv', index=False)
+
+    ratings_data = pd.DataFrame({
+        'user_id': [1, 1, 2, 2],
+        'book_id': [1, 2, 3, 1],
+        'rating': [4.0, 3.5, 4.5, 5.0]
+    })
+    ratings_data.to_csv('ratings.csv', index=False)
+
+    # ... (rest of the code remains the same)
+
+    # Initialize and run system
+    recommender = BookRecommendationSystem()
+
+    try:
+        # Load data
+        recommender.load_data('books.csv', 'ratings.csv')
+
+        # Preprocess books
+        recommender.preprocess_book_data()
+
+        # Create user profiles
+        recommender.create_user_profiles()
+
+        # Train model
+        history = recommender.train_model(epochs=5)
+
+        # Get recommendations for existing user
+        print("\nRecommendations for User 1:")
+        recs = recommender.get_recommendations(user_id=1, num_recommendations=5)
+        for book_id, title, rating in recs:
+            print(f"Book: {title}, Predicted Rating: {rating:.2f}")
+
+        # Get recommendations for new user with preferences
+        print("\nRecommendations for New User (Preferences:sci-fi):")
+        recs = recommender.get_recommendations(preferred_genres=['horror'], num_recommendations=5)
+        for book_id, title, rating in recs:
+            print(f"Book: {title}, Predicted Rating: {rating:.2f}")
+
+        # Save model
+        recommender.save_model('book_recommender')
+
+    except Exception as e:
+        print(f"Error: {e}")
